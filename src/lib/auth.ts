@@ -103,8 +103,8 @@ async function recordFailure(key: string): Promise<void> {
   await getDb().execute({
     sql: `INSERT INTO login_attempts (key, failures, window_start) VALUES (?, 1, ?)
           ON CONFLICT(key) DO UPDATE SET
-            failures = CASE WHEN ? - window_start >= ? THEN 1 ELSE failures + 1 END,
-            window_start = CASE WHEN ? - window_start >= ? THEN ? ELSE window_start END`,
+            failures = CASE WHEN ? - login_attempts.window_start >= ? THEN 1 ELSE login_attempts.failures + 1 END,
+            window_start = CASE WHEN ? - login_attempts.window_start >= ? THEN ? ELSE login_attempts.window_start END`,
     args: [key, now, now, FAILURE_WINDOW_MS, now, FAILURE_WINDOW_MS, now],
   });
 }
