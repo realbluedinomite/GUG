@@ -3,7 +3,7 @@
 import { useState, useEffect, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { CoinMark } from "@/components/CoinMark";
-import { KeyRound, ArrowLeft } from "lucide-react";
+import { KeyRound, ArrowLeft, ExternalLink } from "lucide-react";
 
 type Mode = "login" | "register" | "change";
 
@@ -303,8 +303,23 @@ export default function LoginPage() {
               <p className="text-[12px] text-ash leading-relaxed">
                 Use a new password, never your Parlamentum one. Your name must match the game: that is where your gold comes from and goes back to.
               </p>
-            </>
+              </>
+
           )}
+
+          <div className="pt-3 mt-1 border-t border-rule flex justify-center">
+            <a
+              href="https://www.civilations.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Civilations — the MMO civilization game this exchange trades for"
+              className="inline-flex items-center gap-2 h-8 px-3 rounded-[4px] border border-rule hover:border-zinc-600 bg-black/20 text-[12px] font-medium text-zinc-300 hover:text-paper transition-colors"
+            >
+              <img src="/civilations-icon.png" alt="" className="h-3.5 w-3.5" />
+              <span>Also check out Civilations</span>
+              <ExternalLink className="h-3 w-3 opacity-60" />
+            </a>
+          </div>
         </form>
       </div>
     </div>

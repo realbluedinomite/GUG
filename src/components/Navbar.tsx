@@ -24,6 +24,7 @@ import {
   Bell,
   Newspaper,
   Trophy,
+  ExternalLink,
 } from "lucide-react";
 import WalletModal from "./WalletModal";
 import TermsModal from "./TermsModal";
@@ -184,6 +185,17 @@ function NavbarInner({ onUserRefresh }: { onUserRefresh?: () => void }) {
           </nav>
 
           <div className="ml-auto flex items-center gap-2 sm:gap-3">
+            <a
+              href="https://www.civilations.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Civilations — the MMO civilization game this exchange trades for"
+              className="h-8 px-2.5 rounded-[4px] border border-rule hover:border-zinc-600 flex items-center gap-1.5 transition-colors text-[12px] font-medium text-zinc-300 hover:text-paper"
+            >
+              <img src="/civilations-icon.png" alt="" className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Civilations</span>
+              <ExternalLink className="h-3 w-3 opacity-60" />
+            </a>
             <FloorClock schedule={schedule} clockOffset={clockOffset} />
             <LanguageSwitcher />
 
