@@ -48,7 +48,7 @@ export async function GET() {
         WHERE u.id NOT IN ('usr_treasury', 'usr_house', 'usr_bot')
           AND u.is_admin = 0
         GROUP BY dp.user_id, u.username, u.display_name
-        HAVING total_dividends > 0
+        HAVING COALESCE(SUM(dp.payout_amount), 0) > 0
         ORDER BY total_dividends DESC
         LIMIT 20
       `),

@@ -1,10 +1,208 @@
 import { createClient, Client } from "@libsql/client";
+import { Pool, type PoolClient } from "pg";
 import path from "path";
 import fs from "fs";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Database layer
+//
+// Two client flavors live behind the same libSQL-shaped surface (getDb()):
+//   1. PostgreSQL (Supabase)   — active when DATABASE_URL starts with postgres.
+//      The adapter translates SQLite-dialect SQL (written across the codebase)
+//      to Postgres: PRAGMA no-ops, INSERT OR REPLACE/IGNORE -> ON CONFLICT
+//      upserts, LIKE -> ILIKE, and `?` placeholders -> $n.
+//   2. Local SQLite (libSQL)   — original fallback when no DATABASE_URL is set,
+//      using the bundled parlamentum_market.db file. Unchanged behavior.
+// ─────────────────────────────────────────────────────────────────────────────
 
 // Remote database (Turso / libSQL). The Vercel Marketplace Turso integration names these TURSO_*.
 const remoteDbUrl = () => process.env.DATABASE_URL || process.env.TURSO_DATABASE_URL;
 const remoteDbToken = () => process.env.DATABASE_AUTH_TOKEN || process.env.TURSO_AUTH_TOKEN;
+
+const isPostgresUrl = (url: string | undefined): boolean =>
+  !!url && /^postgres(ql)?:\/\//i.test(url.trim());
+
+// ── Postgres compat layer ────────────────────────────────────────────────────
+
+let _pgPool: Pool | null = null;
+let _pgPoolUrl: string | null = null;
+
+function getPgPool(): Pool {
+  const url = process.env.DATABASE_URL!;
+  if (!_pgPool || _pgPoolUrl !== url) {
+    _pgPoolUrl = url;
+    _pgPool = new Pool({
+      connectionString: url,
+      max: 10,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 15_000,
+      application_name: "gug",
+    });
+    // Never let a stale idle connection crash the process.
+    _pgPool.on("error", (err) => console.warn("pg pool idle client error:", err.message));
+  }
+  return _pgPool;
+}
+
+// Where "INSERT OR REPLACE" may reasonably collide. SQLite picks whichever
+// unique constraint fires at runtime; Postgres needs one target per table.
+// Chosen from the actual schema + call-site intent:
+const CONFLICT_TARGETS: Record<string, string> = {
+  settings: "key",
+  company_motion_votes: "motion_id, user_id",
+  companies: "id",
+  portfolios: "user_id, company_id",
+  orders: "id",
+  candles: "company_id, time_bucket",
+  announcements: "id",
+};
+
+export interface CompatResult {
+  columns: string[];
+  rows: Record<string, unknown>[];
+  rowsAffected: number;
+}
+
+const EMPTY_RESULT: CompatResult = { columns: [], rows: [], rowsAffected: 0 };
+
+// SQLite's implicit rowid column -> Postgres ctid (physical tuple id). Both
+// are only used as ORDER BY tie-breakers on identical created_at values here.
+function swapRowid(sqlText: string): string {
+  // Protect quoted regions so literal strings containing "rowid" stay intact.
+  const parts = sqlText.split(/('(?:[^']|'')*'|"(?:[^"]|"")*")/g);
+  return parts
+    .map((p, i) => (i % 2 === 1 ? p : p.replace(/\browid\b/g, "ctid")))
+    .join("");
+}
+
+// Replace `?` placeholders with $1..$n, skipping quoted regions.
+function bindPlaceholders(sqlText: string): string {
+  let out = "";
+  let n = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < sqlText.length; i++) {
+    const ch = sqlText[i];
+    if (inSingle) {
+      out += ch;
+      if (ch === "'") {
+        if (sqlText[i + 1] === "'") { out += "'"; i++; } // '' escape
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      out += ch;
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; out += ch; continue; }
+    if (ch === '"') { inDouble = true; out += ch; continue; }
+    if (ch === "?") { n += 1; out += `$${n}`; continue; }
+    out += ch;
+  }
+  return out;
+}
+
+// SQLite -> PostgreSQL statement translation (single statement in, single out).
+export function translateSqliteToPostgres(sqlText: string): string | null {
+  let s = sqlText.trim();
+
+  // initDb() fires a few PRAGMAs; they don't exist in Postgres -> no-op.
+  if (/^PRAGMA\b/i.test(s)) return null;
+
+  // LIKE is case-sensitive in Postgres; SQLite's is case-insensitive. ILIKE restores intent.
+  s = s.replace(/\bLIKE\b/g, "ILIKE");
+
+  // SQLite implicit rowid -> Postgres ctid (tie-breaker only, see swapRowid).
+  s = swapRowid(s);
+
+  const stripTrailingSemi = () => {
+    if (/;\s*$/.test(s)) s = s.replace(/;\s*$/, "");
+  };
+
+  const isReplace = /^INSERT\s+OR\s+REPLACE\s+INTO/i.test(s);
+  const isIgnore = /^INSERT\s+OR\s+IGNORE\s+INTO/i.test(s);
+
+  if (isReplace || isIgnore) {
+    s = s.replace(/^INSERT\s+OR\s+(?:REPLACE|IGNORE)\s+INTO/i, "INSERT INTO");
+    stripTrailingSemi();
+    if (isReplace) {
+      const m = /^INSERT\s+INTO\s+"?([A-Za-z_0-9]+)"?\s*\(([^)]+)\)/i.exec(s);
+      const table = m?.[1]?.toLowerCase();
+      if (m) {
+        const cols = m[2]
+          .split(",")
+          .map((c) => c.trim().replace(/^"|"$/g, ""))
+          .filter(Boolean);
+        const target = CONFLICT_TARGETS[table ?? ""] ?? "id";
+        const sets = cols.map((c) => `${c} = EXCLUDED.${c}`).join(", ");
+        s += ` ON CONFLICT (${target}) DO UPDATE SET ${sets}`;
+      }
+      s += ";";
+    } else {
+      s += " ON CONFLICT DO NOTHING;";
+    }
+  }
+
+  return bindPlaceholders(s);
+}
+
+class PgCompatClient {
+  async execute(stmt: string | { sql: string; args?: unknown[] }): Promise<CompatResult> {
+    const sqlRaw = typeof stmt === "string" ? stmt : (stmt?.sql ?? "");
+    const args = (typeof stmt === "object" && stmt !== null ? stmt.args : undefined) ?? [];
+    const translated = translateSqliteToPostgres(sqlRaw);
+    if (translated === null) return EMPTY_RESULT; // PRAGMA etc.
+
+    // libSQL accepts booleans for INTEGER columns; Postgres needs 1/0.
+    const safeArgs = args.map((a) => (typeof a === "boolean" ? (a ? 1 : 0) : a === undefined ? null : a));
+
+    const res = await getPgPool().query(translated, safeArgs as unknown[]);
+    const isSelect = /^SELECT\b/i.test(translated) || /^WITH\b/i.test(translated) ||
+      /^\(?SELECT\b/i.test(translated) || /\bRETURNING\b/i.test(translated);
+    return {
+      columns: res.fields.map((f) => f.name),
+      rows: res.rows as Record<string, unknown>[],
+      rowsAffected: isSelect ? 0 : res.rowCount ?? 0,
+    };
+  }
+
+  // libSQL batch: all statements, in order, on one connection. Transactional
+  // by choice — watcher deposits rely on cross-statement EXISTS guards.
+  async batch(statements: Array<string | { sql: string; args?: unknown[] }>): Promise<CompatResult[]> {
+    if (statements.length === 0) return [];
+    const client: PoolClient = await getPgPool().connect();
+    try {
+      await client.query("BEGIN");
+      const results: CompatResult[] = [];
+      for (const stmt of statements) {
+        const sqlRaw = typeof stmt === "string" ? stmt : (stmt?.sql ?? "");
+        const args = (typeof stmt === "object" && stmt !== null ? stmt.args : undefined) ?? [];
+        const translated = translateSqliteToPostgres(sqlRaw);
+        if (translated === null) { results.push(EMPTY_RESULT); continue; }
+        const safeArgs = args.map((a) => (typeof a === "boolean" ? (a ? 1 : 0) : a === undefined ? null : a));
+        const res = await client.query(translated, safeArgs as unknown[]);
+        const isSelect = /^SELECT\b/i.test(translated) || /^WITH\b/i.test(translated) ||
+          /^\(?SELECT\b/i.test(translated) || /\bRETURNING\b/i.test(translated);
+        results.push({
+          columns: res.fields.map((f) => f.name),
+          rows: res.rows as Record<string, unknown>[],
+          rowsAffected: isSelect ? 0 : res.rowCount ?? 0,
+        });
+      }
+      await client.query("COMMIT");
+      return results;
+    } catch (e) {
+      try { await client.query("ROLLBACK"); } catch {}
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+}
+
+// ── Remote libSQL (legacy Turso path, kept for local SQLite fallback) ────────
 
 let clientInstance: Client | null = null;
 let lastBlobSyncedAt = 0;
@@ -33,11 +231,21 @@ export function scheduleBlobPersist(): void {
 }
 
 export function getDb(): Client {
+  // Returns a libSQL-typed client. When DATABASE_URL is a postgres:// URL the
+  // instance is actually PgCompatClient, cast to Client as an intentional
+  // compat-shim: the shapes the app uses (execute/batch with {sql, args},
+  // result.rows, result.rowsAffected, result.columns) are structurally
+  // identical, while the engine underneath is Postgres.
   if (!clientInstance) {
+    if (isPostgresUrl(process.env.DATABASE_URL)) {
+      clientInstance = new PgCompatClient() as unknown as Client;
+      return clientInstance;
+    }
+
     const databaseUrl = remoteDbUrl();
     const authToken = remoteDbToken();
 
-    if (databaseUrl) {
+    if (databaseUrl && !isPostgresUrl(databaseUrl)) {
       clientInstance = createClient({
         url: databaseUrl.startsWith("libsql://") ? databaseUrl.replace("libsql://", "https://") : databaseUrl,
         authToken: authToken,

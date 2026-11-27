@@ -1,0 +1,16 @@
+node_modules
+.next
+.git
+.env
+.env.*
+*.db
+*.zip
+*.sql
+gug-db-handover-*
+cookies.txt
+handover_db/
+scripts/
+BREAD_CHURCH*
+npm-debug.log*
+.DS_Store
+vercel.json
