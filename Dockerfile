@@ -1,18 +1,18 @@
 # ─── GUG app container (runs on the Vultr droplet next to the supabase stack) ───
-FROM node:22-alpine AS deps
+# node:22-slim (Debian/glibc): @libsql/client ships glibc natives; musl is riskier.
+FROM node:22-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-FROM node:22-alpine AS builder
+FROM node:22-slim AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
-# DATABASE_URL is not needed at build time; API routes prerender dynamically.
 RUN npm run build
 
-FROM node:22-alpine AS runner
+FROM node:22-slim AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
