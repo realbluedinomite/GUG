@@ -104,6 +104,127 @@ function bindPlaceholders(sqlText: string): string {
   return out;
 }
 
+// ── SQLite scalar helpers Postgres lacks ─────────────────────────────────────
+// Quote- and paren-aware rewrites (run before placeholder binding):
+//   ROUND(expr, n)     -> ROUND((expr)::numeric, n)::double precision
+//     Postgres has no round(double precision, integer) — only round(numeric,
+//     integer). The numeric cast provides the overload and the outer cast
+//     keeps CASE branches like `THEN ROUND(...) ELSE excluded.avg_buy_price`
+//     both float8. Single-arg ROUND is untouched (round(float8) exists).
+//     Without this EVERY matched trade 500s mid-fill: the trade row and the
+//     seller's payout land, then the buyer's portfolio credit throws.
+//   MAX(a, b[, …]) / MIN(a, b[, …]) -> GREATEST / LEAST
+//     Postgres MAX/MIN are aggregates only; SQLite's 2+-arg scalar forms must
+//     become GREATEST/LEAST. Single-arg aggregate calls stay untouched.
+//   CAST(x AS INTEGER) -> CAST(x AS BIGINT)
+//     SQLite integers are 64-bit. Without this a param compared against an
+//     INTEGER cast is inferred as int4 and 13-digit epoch-millis values (the
+//     watcher's once-a-minute slot claim) fail with
+//     `value "..." is out of range for type integer` — silently killing the
+//     watcher before its try/block sets watcher_error.
+function splitTopLevelArgs(inner: string): string[] {
+  const args: string[] = [];
+  let cur = "";
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (inSingle) { cur += ch; if (ch === "'") { if (inner[i + 1] === "'") { cur += "'"; i++; } else inSingle = false; } continue; }
+    if (inDouble) { cur += ch; if (ch === '"') inDouble = false; continue; }
+    if (ch === "'") { inSingle = true; cur += ch; continue; }
+    if (ch === '"') { inDouble = true; cur += ch; continue; }
+    if (ch === "(") { depth++; cur += ch; continue; }
+    if (ch === ")") { depth--; cur += ch; continue; }
+    if (ch === "," && depth === 0) { args.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  args.push(cur);
+  return args.map((a) => a.trim());
+}
+
+// Reads the balanced paren group whose "(" sits at openIdx. Returns the inner
+// text (without the outer parens) and the index just after the matching ")".
+function readBalancedParens(sqlText: string, openIdx: number): { inner: string; next: number } {
+  let inner = "";
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let i = openIdx;
+  for (; i < sqlText.length; i++) {
+    const ch = sqlText[i]!;
+    if (inSingle) { inner += ch; if (ch === "'") { if (sqlText[i + 1] === "'") { inner += "'"; i++; } else inSingle = false; } continue; }
+    if (inDouble) { inner += ch; if (ch === '"') inDouble = false; continue; }
+    if (ch === "'") { inSingle = true; inner += ch; continue; }
+    if (ch === '"') { inDouble = true; inner += ch; continue; }
+    if (ch === "(") { depth++; if (depth === 1) continue; inner += ch; continue; }
+    if (ch === ")") { depth--; if (depth === 0) return { inner, next: i + 1 }; inner += ch; continue; }
+    inner += ch;
+  }
+  return { inner, next: i };
+}
+
+function rewriteScalarHelpers(name: string, inner: string): string {
+  const args = splitTopLevelArgs(inner);
+  if (name === "ROUND") {
+    // Two-arg ROUND needs the numeric overload; 1-arg round(float8) exists.
+    // Guard against a trailing comma producing an empty arg.
+    if (args.length === 2 && args[0] && args[1]) {
+      return `ROUND((${args[0]})::numeric, ${args[1]})::double precision`;
+    }
+    return `ROUND(${inner})`;
+  }
+  if (name === "MAX" || name === "MIN") {
+    // Only the 2+-arg scalar form is foreign to Postgres; MAX(col)/MIN(col)
+    // aggregates (1 top-level arg, incl. DISTINCT-qualified) must survive.
+    if (args.length >= 2 && args.every((a) => a.length > 0)) {
+      return `${name === "MAX" ? "GREATEST" : "LEAST"}(${args.join(", ")})`;
+    }
+    return `${name}(${inner})`;
+  }
+  // CAST(x AS INTEGER) -> CAST(x AS BIGINT)
+  const castMatch = /^([\s\S]*?)\s+AS\s+INTEGER\b\s*$/i.exec(inner);
+  if (castMatch) return `CAST(${castMatch[1]} AS BIGINT)`;
+  return `CAST(${inner})`;
+}
+
+function upgradeScalarHelpers(sqlText: string): string {
+  let out = "";
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+  while (i < sqlText.length) {
+    const ch = sqlText[i]!;
+    if (inSingle) {
+      out += ch;
+      if (ch === "'") { if (sqlText[i + 1] === "'") { out += "'"; i += 2; continue; } inSingle = false; }
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      out += ch;
+      if (ch === '"') inDouble = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; out += ch; i += 1; continue; }
+    if (ch === '"') { inDouble = true; out += ch; i += 1; continue; }
+    const m = /^(ROUND|MAX|MIN|CAST)\s*\(/i.exec(sqlText.slice(i));
+    if (m) {
+      const name = m[1]!.toUpperCase();
+      const openIdx = i + m[0].length - 1;
+      const { inner, next } = readBalancedParens(sqlText, openIdx);
+      // Nested helpers inside the args are rewritten by the recursive call.
+      out += rewriteScalarHelpers(name, upgradeScalarHelpers(inner));
+      i = next;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 // SQLite -> PostgreSQL statement translation (single statement in, single out).
 export function translateSqliteToPostgres(sqlText: string): string | null {
   let s = sqlText.trim();
@@ -116,6 +237,9 @@ export function translateSqliteToPostgres(sqlText: string): string | null {
 
   // SQLite implicit rowid -> Postgres ctid (tie-breaker only, see swapRowid).
   s = swapRowid(s);
+
+  // Scalar-helper dialect fixes (ROUND/MAX/MIN/CAST) — see block above.
+  s = upgradeScalarHelpers(s);
 
   const stripTrailingSemi = () => {
     if (/;\s*$/.test(s)) s = s.replace(/;\s*$/, "");
